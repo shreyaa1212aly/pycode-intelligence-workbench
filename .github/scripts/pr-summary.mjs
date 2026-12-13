@@ -15,6 +15,122 @@ import { isTrustedBotComment } from './lib/constants.mjs';
 import { fetchWithRetry, isTransientHttpStatus, isAmbiguousOrTransientWriteError } from './lib/retry.mjs';
 import { resolvePullRequestFromWorkflowRun } from './lib/workflow-run-pr.mjs';
 
+export const SAFE_DIAGNOSTIC_HEADERS = [
+  'x-github-request-id',
+  'x-accepted-github-permissions',
+  'x-oauth-scopes',
+  'x-accepted-oauth-scopes',
+  'x-ratelimit-remaining',
+  'x-ratelimit-reset',
+  'retry-after'
+];
+
+const MAX_ERROR_BODY_LENGTH = 500;
+
+/**
+ * Redacts token-like substrings and truncates error text so diagnostics never leak secrets.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+function sanitizeDiagnosticText(value) {
+  let text = String(value || '').replace(/\s+/g, ' ').trim();
+  const activeToken = process.env.GITHUB_TOKEN;
+  if (activeToken && text.includes(activeToken)) {
+    text = text.split(activeToken).join('[REDACTED]');
+  }
+  text = text
+    .replace(/\b(Bearer|token)\s+[A-Za-z0-9._-]{8,}/gi, '$1 [REDACTED]')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})/g, '[REDACTED]');
+  if (text.length > MAX_ERROR_BODY_LENGTH) {
+    return `${text.slice(0, MAX_ERROR_BODY_LENGTH)}...`;
+  }
+  return text;
+}
+
+/**
+ * Reads an allowlisted response header case-insensitively across Fetch Headers or plain-object mocks.
+ *
+ * @param {Headers | Record<string, any> | null | undefined} headers
+ * @param {string} name
+ * @returns {string}
+ */
+function readHeaderValue(headers, name) {
+  if (!headers) return '';
+  if (typeof headers.get === 'function') {
+    return String(headers.get(name) || '').trim();
+  }
+  if (typeof headers === 'object') {
+    const target = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target && v !== undefined && v !== null) {
+        return String(v).trim();
+      }
+    }
+  }
+  return '';
+}
+
+/**
+ * Extracts sanitized GitHub error body details and allowlisted non-secret response headers.
+ * Never reads or logs request headers, Authorization tokens, secrets, or environment variables.
+ *
+ * @param {Response | Record<string, any> | null | undefined} res
+ * @returns {Promise<string>}
+ */
+export async function extractSafeHttpDiagnostic(res) {
+  if (!res || typeof res !== 'object') {
+    return '';
+  }
+
+  const parts = [];
+  let rawText = '';
+  let parsedJson = null;
+
+  try {
+    if (typeof res.text === 'function') {
+      rawText = await res.text();
+      if (rawText) {
+        try {
+          parsedJson = JSON.parse(rawText);
+        } catch {
+          parsedJson = null;
+        }
+      }
+    } else if (typeof res.json === 'function') {
+      parsedJson = await res.json();
+    }
+  } catch {
+    // Preserve original HTTP failure even if body stream cannot be parsed.
+  }
+
+  if (parsedJson && typeof parsedJson === 'object') {
+    if (parsedJson.message) {
+      parts.push(`message=${sanitizeDiagnosticText(parsedJson.message)}`);
+    }
+    if (Array.isArray(parsedJson.errors) && parsedJson.errors.length > 0) {
+      parts.push(`errors=${sanitizeDiagnosticText(JSON.stringify(parsedJson.errors))}`);
+    }
+    if (parsedJson.documentation_url) {
+      parts.push(`docs=${sanitizeDiagnosticText(parsedJson.documentation_url)}`);
+    }
+    if (parts.length === 0) {
+      parts.push(`body=${sanitizeDiagnosticText(JSON.stringify(parsedJson))}`);
+    }
+  } else if (rawText) {
+    parts.push(`body=${sanitizeDiagnosticText(rawText)}`);
+  }
+
+  for (const headerName of SAFE_DIAGNOSTIC_HEADERS) {
+    const val = readHeaderValue(res.headers, headerName);
+    if (val) {
+      parts.push(`${headerName}=${sanitizeDiagnosticText(val)}`);
+    }
+  }
+
+  return parts.join('; ');
+}
+
 export const EXPECTED_JOBS = [
   'Backend Validation (Python 3.11)',
   'Backend Validation (Python 3.13)',
@@ -164,7 +280,8 @@ export async function handleWorkflowRunCompleted({ client, event, fetchFn = glob
     );
 
     if (!jobsRes.ok) {
-      errorMessage = `GitHub API error fetching jobs (HTTP ${jobsRes.status})`;
+      const jobsDiag = await extractSafeHttpDiagnostic(jobsRes);
+      errorMessage = `GitHub API error fetching jobs (HTTP ${jobsRes.status}${jobsDiag ? `: ${jobsDiag}` : ''})`;
     } else {
       const jobsData = await jobsRes.json();
       if (jobsData?.jobs && Array.isArray(jobsData.jobs)) {
@@ -214,7 +331,10 @@ export async function handleWorkflowRunCompleted({ client, event, fetchFn = glob
 
       if (!commentsRes || !commentsRes.ok) {
         const status = commentsRes?.status || 'unknown';
-        throw new Error(`Failed to list comments for PR #${prNumber} (HTTP ${status}): cannot safely determine existing summary status`);
+        const diagnostic = await extractSafeHttpDiagnostic(commentsRes);
+        throw new Error(
+          `Failed to list comments for PR #${prNumber} (HTTP ${status}): cannot safely determine existing summary status${diagnostic ? ` (${diagnostic})` : ''}`
+        );
       }
 
       let comments;
@@ -262,7 +382,10 @@ export async function handleWorkflowRunCompleted({ client, event, fetchFn = glob
 
     if (!updateRes || !updateRes.ok) {
       const status = updateRes?.status || 'unknown';
-      throw new Error(`Failed to update PR summary comment #${commentId}: HTTP ${status}`);
+      const diagnostic = await extractSafeHttpDiagnostic(updateRes);
+      throw new Error(
+        `Failed to update PR summary comment #${commentId}: HTTP ${status}${diagnostic ? ` (${diagnostic})` : ''}`
+      );
     }
     return { handled: true, action: 'comment_updated', prNumber, commentId };
   }
@@ -307,7 +430,10 @@ export async function handleWorkflowRunCompleted({ client, event, fetchFn = glob
       throw new Error(`Failed to create PR summary comment on #${prNumber}: ${firstAttempt.err.message}`);
     }
     const status = firstAttempt.res?.status || 'unknown';
-    throw new Error(`Failed to create PR summary comment on #${prNumber}: HTTP ${status}`);
+    const diagnostic = await extractSafeHttpDiagnostic(firstAttempt.res);
+    throw new Error(
+      `Failed to create PR summary comment on #${prNumber}: HTTP ${status}${diagnostic ? ` (${diagnostic})` : ''}`
+    );
   }
 
   // Ambiguous network/transient failure on initial POST: reconcile complete paginated history first.
@@ -333,7 +459,10 @@ export async function handleWorkflowRunCompleted({ client, event, fetchFn = glob
       throw new Error(`Failed to create PR summary comment on #${prNumber}: ${secondAttempt.err.message}`);
     }
     const status = secondAttempt.res?.status || 'unknown';
-    throw new Error(`Failed to create PR summary comment on #${prNumber}: HTTP ${status}`);
+    const diagnostic = await extractSafeHttpDiagnostic(secondAttempt.res);
+    throw new Error(
+      `Failed to create PR summary comment on #${prNumber}: HTTP ${status}${diagnostic ? ` (${diagnostic})` : ''}`
+    );
   }
 
   // Ambiguous recovery POST: perform reconciliation only, never issue a third POST.
@@ -343,9 +472,10 @@ export async function handleWorkflowRunCompleted({ client, event, fetchFn = glob
     return { ...updated, reconciled: true };
   }
 
+  const recoveryDiagnostic = await extractSafeHttpDiagnostic(secondAttempt.res);
   const recoveryReason = secondAttempt.err
     ? secondAttempt.err.message
-    : `HTTP ${secondAttempt.res?.status || 'unknown'}`;
+    : `HTTP ${secondAttempt.res?.status || 'unknown'}${recoveryDiagnostic ? ` (${recoveryDiagnostic})` : ''}`;
   throw new Error(
     `Failed to create PR summary comment on #${prNumber} after recovery POST (${recoveryReason}); final reconciliation confirmed marker absent`
   );
@@ -370,7 +500,7 @@ if (process.env.GITHUB_EVENT_PATH && process.argv[1]?.endsWith('pr-summary.mjs')
       const result = await handleWorkflowRunCompleted({ client, event });
       console.log('Result:', JSON.stringify(result));
     } catch (error) {
-      console.error('Fatal error during PR summary generation:', error);
+      console.error('Fatal error during PR summary generation:', error?.message || String(error));
       process.exit(1);
     }
   });
