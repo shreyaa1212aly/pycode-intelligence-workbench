@@ -204,3 +204,56 @@ def test_direct_break_is_still_detected():
                     break
     """)
     assert loop.has_break is True
+
+
+# ------------------------------------------------------------------------------
+# while-loop progress must update a variable used by the condition
+# ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("update", ["n //= 2", "n *= 2"])
+def test_unrelated_variable_update_does_not_establish_log_bound(update):
+    loop = _loop(f"""
+        def process(flag, n):
+            while flag:
+                {update}
+    """)
+
+    assert loop.is_halving is False
+    assert loop.is_doubling is False
+    assert loop.is_binary_search is False
+    assert loop.complexity_class != "O(log n)"
+
+
+def test_condition_variable_halving_remains_logarithmic():
+    loop = _loop("""
+        def process(n):
+            while n > 1:
+                n //= 2
+    """)
+
+    assert loop.is_halving is True
+    assert loop.complexity_class == "O(log n)"
+
+
+def test_condition_variable_doubling_remains_logarithmic():
+    loop = _loop("""
+        def process(n, limit):
+            while n < limit:
+                n *= 2
+    """)
+
+    assert loop.is_doubling is True
+    assert loop.complexity_class == "O(log n)"
+
+
+def test_unrelated_binary_search_updates_do_not_establish_log_bound():
+    loop = _loop("""
+        def process(flag, items):
+            low, high = 0, len(items)
+            while flag:
+                mid = (low + high) // 2
+                low = mid + 1
+    """)
+
+    assert loop.is_binary_search is False
+    assert loop.complexity_class != "O(log n)"

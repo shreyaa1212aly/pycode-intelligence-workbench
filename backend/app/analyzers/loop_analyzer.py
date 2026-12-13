@@ -542,8 +542,13 @@ class LoopAnalyzer:
         is_binary_search = False
         target_var = None
 
+        cond_vars = {
+            n.id for n in ast.walk(while_node.test)
+            if isinstance(n, ast.Name)
+        }
+
         has_mid_calc = False
-        updates_low_or_high = False
+        updated_bounds = set()
 
         # Only updates that run in this loop's own scope can bound it. Bodies of
         # nested functions and lambdas are deferred, and assignments in a class
@@ -556,31 +561,42 @@ class LoopAnalyzer:
                         if name == "mid":
                             has_mid_calc = True
                         if name in ("low", "high", "left", "right"):
-                            updates_low_or_high = True
+                            updated_bounds.add(name)
 
                         if isinstance(body_node.value, ast.BinOp):
                             if isinstance(body_node.value.op, (ast.FloorDiv, ast.Div, ast.RShift)):
-                                if isinstance(body_node.value.left, ast.Name) and body_node.value.left.id == name:
+                                if (
+                                    isinstance(body_node.value.left, ast.Name)
+                                    and body_node.value.left.id == name
+                                    and name in cond_vars
+                                ):
                                     is_halving = True
                                     target_var = name
                             elif isinstance(body_node.value.op, (ast.Mult, ast.LShift)):
-                                if isinstance(body_node.value.left, ast.Name) and body_node.value.left.id == name:
+                                if (
+                                    isinstance(body_node.value.left, ast.Name)
+                                    and body_node.value.left.id == name
+                                    and name in cond_vars
+                                ):
                                     is_doubling = True
                                     target_var = name
 
             elif isinstance(body_node, ast.AugAssign):
                 if isinstance(body_node.target, ast.Name):
                     name = body_node.target.id
-                    if isinstance(body_node.op, (ast.FloorDiv, ast.Div, ast.RShift)):
+                    if isinstance(body_node.op, (ast.FloorDiv, ast.Div, ast.RShift)) and name in cond_vars:
                         is_halving = True
                         target_var = name
-                    elif isinstance(body_node.op, (ast.Mult, ast.LShift)):
+                    elif isinstance(body_node.op, (ast.Mult, ast.LShift)) and name in cond_vars:
                         is_doubling = True
                         target_var = name
                     elif name in ("low", "high", "left", "right"):
-                        updates_low_or_high = True
+                        updated_bounds.add(name)
 
-        if has_mid_calc and updates_low_or_high:
+        if (
+            has_mid_calc
+            and bool(updated_bounds & cond_vars)
+        ):
             is_binary_search = True
             is_halving = True
             target_var = "search_interval"
