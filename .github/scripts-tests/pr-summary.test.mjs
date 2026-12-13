@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   generateCiSummaryComment,
   handleWorkflowRunCompleted,
+  extractSafeHttpDiagnostic,
   EXPECTED_JOBS
 } from '../scripts/pr-summary.mjs';
 import { MARKERS } from '../scripts/lib/response-templates.mjs';
@@ -776,5 +777,87 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
       /final reconciliation confirmed marker absent/
     );
     assert.equal(absentPostCalls, 2, 'Must stop at 2 POSTs total (1 initial + 1 recovery)');
+  });
+
+  test('25. captures safe 403 error body and allowlisted GitHub permission headers without leaking secrets', async () => {
+    const previousToken = process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = 'ghs_super_secret_runtime_token_12345';
+
+    try {
+      const client = { owner: 'owner', repo: 'repo' };
+      const event = {
+        workflow_run: {
+          id: 905,
+          conclusion: 'success',
+          pull_requests: [{ number: 2 }]
+        }
+      };
+
+      const mockFetch = async (url, opts = {}) => {
+        if (url.includes('/actions/runs/905/jobs')) {
+          return { ok: true, json: async () => ({ jobs: makeAllFivePassingJobs() }) };
+        }
+        if (url.includes('/issues/2/comments') && (!opts.method || opts.method === 'GET')) {
+          return { ok: true, json: async () => [] };
+        }
+        if (url.includes('/issues/2/comments') && opts.method === 'POST') {
+          return {
+            ok: false,
+            status: 403,
+            headers: new Headers({
+              'x-github-request-id': 'ABCD:1234:5678',
+              'x-accepted-github-permissions': 'issues=write; pull_requests=write',
+              'x-ratelimit-remaining': '4999',
+              'authorization': 'Bearer ghs_leaked_header_should_be_ignored',
+              'set-cookie': 'session=secret_cookie_value'
+            }),
+            text: async () =>
+              JSON.stringify({
+                message: 'Resource not accessible by integration (Bearer ghs_super_secret_runtime_token_12345)',
+                documentation_url: 'https://docs.github.com/rest/issues/comments#create-an-issue-comment'
+              })
+          };
+        }
+        return { ok: false, status: 404 };
+      };
+
+      let caughtError = null;
+      try {
+        await handleWorkflowRunCompleted({ client, event, fetchFn: mockFetch });
+      } catch (err) {
+        caughtError = err;
+      }
+
+      assert.ok(caughtError, 'Expected 403 POST failure to throw');
+      assert.match(caughtError.message, /Failed to create PR summary comment on #2: HTTP 403/);
+      assert.match(caughtError.message, /message=Resource not accessible by integration/);
+      assert.match(caughtError.message, /x-github-request-id=ABCD:1234:5678/);
+      assert.match(caughtError.message, /x-accepted-github-permissions=issues=write; pull_requests=write/);
+      assert.match(caughtError.message, /x-ratelimit-remaining=4999/);
+      assert.doesNotMatch(caughtError.message, /ghs_super_secret_runtime_token_12345/);
+      assert.doesNotMatch(caughtError.message, /ghs_leaked_header_should_be_ignored/);
+      assert.doesNotMatch(caughtError.message, /secret_cookie_value/);
+      assert.doesNotMatch(caughtError.message, /set-cookie/i);
+
+      const plainObjDiag = await extractSafeHttpDiagnostic({
+        headers: {
+          'X-GitHub-Request-Id': 'REQ-99',
+          'X-Accepted-GitHub-Permissions': 'pull_requests=write',
+          'Authorization': 'Bearer secret_val'
+        },
+        text: async () => 'Forbidden plain text with ghp_abcdef1234567890'
+      });
+      assert.match(plainObjDiag, /body=Forbidden plain text with \[REDACTED\]/);
+      assert.match(plainObjDiag, /x-github-request-id=REQ-99/);
+      assert.match(plainObjDiag, /x-accepted-github-permissions=pull_requests=write/);
+      assert.doesNotMatch(plainObjDiag, /ghp_abcdef1234567890/);
+      assert.doesNotMatch(plainObjDiag, /secret_val/);
+    } finally {
+      if (previousToken === undefined) {
+        delete process.env.GITHUB_TOKEN;
+      } else {
+        process.env.GITHUB_TOKEN = previousToken;
+      }
+    }
   });
 });

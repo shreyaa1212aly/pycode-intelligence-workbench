@@ -99,18 +99,32 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
     }
   }
 
-  // 1e. Check PR summary workflow is isolated from PR intake and retains required permissions
+  // 1e. Check PR summary workflow is isolated from PR intake and enforces required permissions
   if (file === 'pull-request-summary.yml') {
-    const hasPullRequestsRead = /pull-requests:\s*read/.test(content);
-    const hasIssuesWrite = /issues:\s*write/.test(content);
-    const hasActionsRead = /actions:\s*read/.test(content);
+    const hasContentsRead = /\bcontents:\s*read\b/.test(content);
+    const hasActionsRead = /\bactions:\s*read\b/.test(content);
+    const hasIssuesWrite = /\bissues:\s*write\b/.test(content);
+    const hasPullRequestsWrite = /\bpull-requests:\s*write\b/.test(content);
+    const hasPermissionDowngradeOrExcess =
+      /\bpull-requests:\s*read\b/.test(content) ||
+      /\bissues:\s*read\b/.test(content) ||
+      /\bcontents:\s*write\b/.test(content) ||
+      /\bactions:\s*write\b/.test(content);
     const runsSummaryScript = content.includes('node .github/scripts/pr-summary.mjs');
     const coupledToIntake = content.includes('pr-intake.mjs');
 
-    if (hasPullRequestsRead && hasIssuesWrite && hasActionsRead && runsSummaryScript && !coupledToIntake) {
-      logs.push(`  ✔ Isolated CI summary contract verified (decoupled from pr-intake.mjs, least-privilege permissions)`);
+    if (
+      hasContentsRead &&
+      hasActionsRead &&
+      hasIssuesWrite &&
+      hasPullRequestsWrite &&
+      !hasPermissionDowngradeOrExcess &&
+      runsSummaryScript &&
+      !coupledToIntake
+    ) {
+      logs.push(`  ✔ Isolated CI summary contract verified (decoupled from pr-intake.mjs, contents/actions: read, issues/pull-requests: write)`);
     } else {
-      errors.push(`  ❌ pull-request-summary.yml must run pr-summary.mjs independently of pr-intake.mjs with actions: read, issues: write, and pull-requests: read!`);
+      errors.push(`  ❌ pull-request-summary.yml must run pr-summary.mjs independently of pr-intake.mjs with contents: read, actions: read, issues: write, and pull-requests: write (never read-only PR/issue permissions or excess contents/actions writes)!`);
     }
   }
 

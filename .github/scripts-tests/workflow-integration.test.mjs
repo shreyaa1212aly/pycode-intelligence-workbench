@@ -165,6 +165,30 @@ describe('Workflow Integration & Security Contract Tests', () => {
     assert.equal(validateWorkflowContent('pull-request-intake.yml', intakeWriteAll).valid, false);
   });
 
+  test('pull-request-summary.yml enforces contents: read, actions: read, issues: write, and pull-requests: write and fails validation if downgraded', () => {
+    const summary = readWorkflow('pull-request-summary.yml');
+    assert.equal(validateWorkflowContent('pull-request-summary.yml', summary).valid, true);
+    assert.match(
+      summary,
+      /permissions:\r?\n\s+contents:\s*read\r?\n\s+actions:\s*read\r?\n\s+issues:\s*write\r?\n\s+pull-requests:\s*write/
+    );
+
+    const downgradedPrRead = summary.replace('pull-requests: write', 'pull-requests: read');
+    assert.equal(validateWorkflowContent('pull-request-summary.yml', downgradedPrRead).valid, false);
+
+    const downgradedIssuesRead = summary.replace('issues: write', 'issues: read');
+    assert.equal(validateWorkflowContent('pull-request-summary.yml', downgradedIssuesRead).valid, false);
+
+    const excessContentsWrite = summary.replace('contents: read', 'contents: write');
+    assert.equal(validateWorkflowContent('pull-request-summary.yml', excessContentsWrite).valid, false);
+
+    const excessActionsWrite = summary.replace('actions: read', 'actions: write');
+    assert.equal(validateWorkflowContent('pull-request-summary.yml', excessActionsWrite).valid, false);
+
+    const summaryWriteAll = summary.replace(/permissions:[\s\S]*?pull-requests:\s*write/, 'permissions: write-all');
+    assert.equal(validateWorkflowContent('pull-request-summary.yml', summaryWriteAll).valid, false);
+  });
+
   test('createGitHubClient retries transient 5xx/429 errors, never retries 403/404, and paginates files & labels', async () => {
     let serverErrCount = 0;
     let forbiddenCount = 0;
